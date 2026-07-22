@@ -1,8 +1,8 @@
-name: Test formula
+name: brew test-bot
 
-# Real install-test of the formula on a clean macOS runner (no local footprint).
-# actions/checkout is SHA-pinned (supply-chain); Homebrew/actions/setup-homebrew is Homebrew's
-# first-party action, used at @master per their documented guidance.
+# Canonical Homebrew tap CI (from `brew tap-new`). On push: cleanup + setup + tap-syntax.
+# On a PR: also a full install-test of the changed formula on clean runners (no local footprint).
+# Homebrew/actions/setup-homebrew is Homebrew's first-party action, used at @master per their guidance.
 
 on:
   push:
@@ -17,16 +17,22 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    runs-on: macos-14
+  test-bot:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-      - uses: Homebrew/actions/setup-homebrew@master
-      - name: Tap this checkout
-        run: brew tap on-a-diet/tap "${GITHUB_WORKSPACE}"
-      - name: Audit formula
-        run: brew audit --strict --online --formula onadiet
-      - name: Install formula
-        run: brew install --verbose --formula onadiet
-      - name: Test formula
-        run: brew test --verbose --formula onadiet
+      - name: Set up Homebrew
+        id: set-up-homebrew
+        uses: Homebrew/actions/setup-homebrew@master
+
+      - run: brew test-bot --only-cleanup-before
+
+      - run: brew test-bot --only-setup
+
+      - run: brew test-bot --only-tap-syntax
+
+      - run: brew test-bot --only-formulae
+        if: github.event_name == 'pull_request'
