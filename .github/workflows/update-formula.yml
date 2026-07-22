@@ -1,0 +1,74 @@
+name: update-formula
+
+# Self-updating tap. On a schedule, check npm for a newer `onadiet` release; if there is one,
+# bump this formula to match, VALIDATE it inline (the same checks brew test-bot runs), and open a
+# PR for review. Authenticated with the built-in GITHUB_TOKEN — ephemeral, scoped to THIS repo,
+# nothing to leak or rotate. No personal access token anywhere.
+#
+# The security decision "should this version ship?" already happened upstream, gated by a human, at
+# the onadiet npm publish (OIDC + a required-reviewer environment). This job only mirrors what is
+# already public on npm, so it never makes a new trust decision.
+
+on:
+  schedule:
+    - cron: '17 9 * * *' # daily, ~09:17 UTC
+  workflow_dispatch: {}
+
+concurrency:
+  group: update-formula
+  cancel-in-progress: false
+
+permissions:
+  contents: write # push the bump branch
+  pull-requests: write # open the bump PR
+
+jobs:
+  bump:
+    runs-on: macos-14 # brew is native here
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Homebrew
+        uses: Homebrew/actions/setup-homebrew@master
+
+      - name: Is a newer onadiet on npm?
+        id: check
+        run: |
+          set -euo pipefail
+          latest="$(npm view onadiet version)"
+          current="$(sed -n 's|.*onadiet-\(.*\)\.tgz.*|\1|p' Formula/onadiet.rb)"
+          echo "npm=$latest  formula=$current"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+          [ "$latest" = "$current" ] && echo "stale=false" >> "$GITHUB_OUTPUT" || echo "stale=true" >> "$GITHUB_OUTPUT"
+
+      - name: Bump, validate inline, open PR
+        if: steps.check.outputs.stale == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LATEST: ${{ steps.check.outputs.latest }}
+        run: |
+          set -euo pipefail
+          branch="bump-onadiet-${LATEST}"
+          # Already proposed? Don't duplicate.
+          if [ -n "$(git ls-remote --heads origin "$branch")" ]; then
+            echo "PR branch $branch already exists — nothing to do."
+            exit 0
+          fi
+
+          url="https://registry.npmjs.org/onadiet/-/onadiet-${LATEST}.tgz"
+          sha="$(curl -fsSL "$url" | shasum -a 256 | cut -d' ' -f1)"
+          sed -i '' -E "s|url \".*\"|url \"${url}\"|" Formula/onadiet.rb
+          sed -i '' -E "s|sha256 \".*\"|sha256 \"${sha}\"|" Formula/onadiet.rb
+
+          # Validate exactly like the PR would be checked — a broken bump never becomes a PR.
+          brew audit --strict --online --formula ./Formula/onadiet.rb
+          brew install --formula ./Formula/onadiet.rb
+          brew test onadiet
+
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git commit -am "onadiet ${LATEST}"
+          git push -u origin "$branch"
+          gh pr create --head "$branch" --title "onadiet ${LATEST}" --body \
+            "Automated bump to onadiet \`${LATEST}\` (mirrors the npm release). Validated inline on this runner: \`brew audit --strict --online\` + \`brew install\` + \`brew test\`. Opened by the tap's own GITHUB_TOKEN — no PAT. Review the url/sha256 diff and merge."
