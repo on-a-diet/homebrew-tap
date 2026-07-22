@@ -1,0 +1,32 @@
+name: Test formula
+
+# Real install-test of the formula on a clean macOS runner (no local footprint).
+# actions/checkout is SHA-pinned (supply-chain); Homebrew/actions/setup-homebrew is Homebrew's
+# first-party action, used at @master per their documented guidance.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: brew-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: Homebrew/actions/setup-homebrew@master
+      - name: Tap this checkout
+        run: brew tap on-a-diet/tap "${GITHUB_WORKSPACE}"
+      - name: Audit formula
+        run: brew audit --strict --online --formula onadiet
+      - name: Install formula
+        run: brew install --verbose --formula onadiet
+      - name: Test formula
+        run: brew test --verbose --formula onadiet
