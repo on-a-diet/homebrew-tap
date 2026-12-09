@@ -22,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, ubuntu-24.04]
+        os: [macos-latest, ubuntu-24.04] # macos-latest: GitHub retires pinned macOS images (macos-14 is gone)
     runs-on: ${{ matrix.os }}
     steps:
       - name: Set up Homebrew
