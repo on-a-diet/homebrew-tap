@@ -24,6 +24,7 @@ jobs:
       matrix:
         os: [macos-latest, ubuntu-24.04] # macos-latest: GitHub retires pinned macOS images (macos-14 is gone)
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30 # an install test takes a few minutes; this bounds a hung runner
     steps:
       - name: Set up Homebrew
         id: set-up-homebrew
