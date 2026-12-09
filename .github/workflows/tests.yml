@@ -2,7 +2,8 @@ name: brew test-bot
 
 # Canonical Homebrew tap CI (from `brew tap-new`). On push: cleanup + setup + tap-syntax.
 # On a PR: also a full install-test of the changed formula on clean runners (no local footprint).
-# Homebrew/actions/setup-homebrew is Homebrew's first-party action, used at @master per their guidance.
+# Homebrew/actions/setup-homebrew is Homebrew's first-party action, used at its default branch, main, per their
+# guidance: it moves with brew itself.
 
 on:
   push:
@@ -21,12 +22,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-14, ubuntu-24.04]
+        os: [macos-latest, ubuntu-24.04] # macos-latest: GitHub retires pinned macOS images (macos-14 is gone)
     runs-on: ${{ matrix.os }}
     steps:
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@master
+        uses: Homebrew/actions/setup-homebrew@main
 
       - run: brew test-bot --only-cleanup-before
 

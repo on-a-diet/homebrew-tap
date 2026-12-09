@@ -1,0 +1,73 @@
+name: Sync formula from npm
+
+# Lives in the TAP repository (OWNER/homebrew-TAP), not in the package's repository. The registry is the
+# source of truth: on a schedule, read the newest published version of the package and, when the formula
+# points at an older one, open a PR bumping its url + sha256. Pulling from the registry needs no credential
+# for any other repository; pushing from the package's repository would need a long-lived token that can
+# write here. The tap's own CI install-tests the PR — approve its runs, because GitHub holds CI on a PR
+# opened with the workflow token until someone with write access does.
+#
+# Only versions the release pipeline built are taken: a hand-published version carries no provenance
+# attestation, and the formula is not moved to it.
+#
+# Package: onadiet on npm (unscoped). Formula: Formula/onadiet.rb.
+
+on:
+  schedule:
+    - cron: '17 * * * *' # hourly
+  workflow_dispatch:
+
+permissions:
+  contents: write # push the bump branch
+  pull-requests: write # open the PR
+
+concurrency:
+  group: formula-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Bump the formula when npm has a newer, attested version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest="$(npm view onadiet version)"
+          current="$(sed -nE 's#^  url ".*/onadiet-([0-9][^"]*)\.tgz"#\1#p' Formula/onadiet.rb)"
+          if [ -z "$current" ]; then
+            echo "::error::could not read the current version from Formula/onadiet.rb"
+            exit 1
+          fi
+          if [ "$latest" = "$current" ]; then
+            echo "formula already at $latest"
+            exit 0
+          fi
+          if [ "$(npm view "onadiet@$latest" dist.attestations --json | head -c 1)" != "{" ]; then
+            echo "::error::onadiet@$latest carries no provenance attestation, so the pipeline did not build it — not bumping"
+            exit 1
+          fi
+          branch="bump-onadiet-$latest"
+          if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
+            echo "a PR branch for $latest already exists"
+            exit 0
+          fi
+          url="https://registry.npmjs.org/onadiet/-/onadiet-$latest.tgz"
+          # Right after `latest` moves, the tarball URL can still 404 for minutes: retry before failing.
+          for attempt in 1 2 3 4 5 6; do
+            if curl -fsSL --max-time 30 "$url" -o package.tgz; then break; fi
+            if [ "$attempt" = 6 ]; then echo "::error::$url not downloadable yet; the next hourly run retries"; exit 1; fi
+            sleep 60
+          done
+          sha="$(sha256sum package.tgz | cut -d' ' -f1)"
+          rm -f package.tgz
+          git switch -c "$branch"
+          sed -i -E "s#^  url \".*\"#  url \"$url\"#; s#^  sha256 \".*\"#  sha256 \"$sha\"#" Formula/onadiet.rb
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "onadiet $latest"
+          git push -u origin "$branch"
+          gh pr create --fill --head "$branch"
