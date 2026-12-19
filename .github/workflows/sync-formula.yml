@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read # the tap bot's own token pushes the bump branch; this token only reads
+  contents: read # the tap bot's own token pushes the bump branch
   pull-requests: write # approve the bump pull request the tap bot opened
 
 concurrency:
@@ -19,6 +19,8 @@ concurrency:
 
 jobs:
   sync:
+    # A dispatch from another branch would run that branch's copy of this file with the tap bot's key.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -41,6 +43,10 @@ jobs:
           if [ "$latest" = "$current" ]; then
             echo "formula already at $latest"
             exit 0
+          fi
+          if [ "$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -n 1)" != "$latest" ]; then
+            echo "::error::npm's latest onadiet ($latest) is older than the formula's ($current) — not moving the formula back"
+            exit 1
           fi
           branch="bump-onadiet-$latest"
           if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
@@ -95,9 +101,13 @@ jobs:
             if [ "$attempt" = 6 ]; then echo "::error::$url not downloadable yet; the next hourly run retries"; exit 1; fi
             sleep 60
           done
-          if ! curl -fsSL --max-time 30 "https://registry.npmjs.org/-/npm/v1/attestations/onadiet@$LATEST" \
-            | jq -e 'first(.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1") | .bundle)' \
-              > "$RUNNER_TEMP/provenance.json"; then
+          if ! curl -fsSL --max-time 30 --retry 5 --retry-delay 10 --retry-all-errors \
+            "https://registry.npmjs.org/-/npm/v1/attestations/onadiet@$LATEST" -o "$RUNNER_TEMP/attestations.json"; then
+            echo "::error::could not fetch onadiet@$LATEST's provenance from npm; the next hourly run retries"
+            exit 1
+          fi
+          if ! jq -e 'first(.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1") | .bundle)' \
+            "$RUNNER_TEMP/attestations.json" > "$RUNNER_TEMP/provenance.json"; then
             echo "::error::onadiet@$LATEST has no provenance on npm, so onadiet's release workflow did not publish it — not bumping"
             exit 1
           fi
@@ -122,7 +132,8 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      - name: Open the bump pull request as the tap bot, set to merge once its tests pass
+      - name: Push the bump branch as the tap bot
+        id: push
         if: steps.check.outputs.latest != ''
         env:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
@@ -140,10 +151,21 @@ jobs:
           sed -i -E "s#^  url \".*\"#  url \"$URL\"#; s#^  sha256 \".*\"#  sha256 \"$SHA256\"#" Formula/onadiet.rb
           git commit -am "onadiet $LATEST"
           git push -u origin "$BRANCH"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Open the bump pull request, set to merge once its tests pass
+        if: steps.check.outputs.latest != ''
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          LATEST: ${{ steps.check.outputs.latest }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+          HEAD: ${{ steps.push.outputs.head }}
+        run: |
+          set -euo pipefail
           body="Moves the formula to onadiet $LATEST: the url and sha256 of the npm tarball, whose provenance shows"
           body="$body onadiet's release workflow built it from tag v$LATEST. It merges itself once brew test-bot passes"
           gh pr create --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --title "onadiet $LATEST" --body "$body on macOS and Linux."
-          gh pr merge "$BRANCH" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$(git rev-parse HEAD)"
+          gh pr merge "$BRANCH" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD"
 
       - name: Approve the bump pull request
         if: steps.check.outputs.latest != ''
@@ -153,3 +175,30 @@ jobs:
         run: |
           gh pr review "$BRANCH" --repo "$GITHUB_REPOSITORY" --approve \
             --body "The change is the url and sha256 of a tarball whose provenance this workflow checked."
+
+      - name: Remove a half-done bump so the next hourly run starts over
+        if: failure() && steps.push.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+        run: |
+          if gh pr view "$BRANCH" --repo "$GITHUB_REPOSITORY" --json state --jq .state | grep -qx OPEN; then
+            gh pr close "$BRANCH" --repo "$GITHUB_REPOSITORY" --delete-branch \
+              --comment "This run failed before the bump was set to merge itself; the next hourly run opens a new one."
+          else
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH"
+          fi
+
+      - name: Close bump pull requests for older versions
+        if: steps.check.outputs.latest != ''
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          LATEST: ${{ steps.check.outputs.latest }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+        run: |
+          set -euo pipefail
+          gh pr list --repo "$GITHUB_REPOSITORY" --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("bump-onadiet-")) | select(.headRefName != env.BRANCH) | .number' |
+            while read -r number; do
+              gh pr close "$number" --repo "$GITHUB_REPOSITORY" --delete-branch --comment "Superseded by onadiet $LATEST."
+            done
