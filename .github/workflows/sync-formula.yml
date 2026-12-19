@@ -1,16 +1,8 @@
 name: Sync formula from npm
 
-# Lives in the TAP repository (OWNER/homebrew-TAP), not in the package's repository. The registry is the
-# source of truth: on a schedule, read the newest published version of the package and, when the formula
-# points at an older one, open a PR bumping its url + sha256. Pulling from the registry needs no credential
-# for any other repository; pushing from the package's repository would need a long-lived token that can
-# write here. The tap's own CI install-tests the PR — approve its runs, because GitHub holds CI on a PR
-# opened with the workflow token until someone with write access does.
-#
-# Only versions the release pipeline built are taken: a hand-published version carries no provenance
-# attestation, and the formula is not moved to it.
-#
-# Package: onadiet on npm (unscoped). Formula: Formula/onadiet.rb.
+# Hourly, and on demand: when npm has a newer onadiet than Formula/onadiet.rb, check that onadiet's release workflow
+# built that exact tarball, then open a bump pull request as the tap bot and set it to merge itself once brew
+# test-bot passes on macOS and Linux. README.md ("How the formula follows npm") explains every step and error.
 
 on:
   schedule:
@@ -18,8 +10,8 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write # push the bump branch
-  pull-requests: write # open the PR
+  contents: read # the tap bot's own token pushes the bump branch
+  pull-requests: write # approve the bump pull request the tap bot opened
 
 concurrency:
   group: formula-sync
@@ -27,11 +19,17 @@ concurrency:
 
 jobs:
   sync:
+    # A dispatch from another branch would run that branch's copy of this file with the tap bot's key.
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Bump the formula when npm has a newer, attested version
+        with:
+          persist-credentials: false
+
+      - name: Compare the formula with npm
+        id: check
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -46,28 +44,162 @@ jobs:
             echo "formula already at $latest"
             exit 0
           fi
-          if [ "$(npm view "onadiet@$latest" dist.attestations --json | head -c 1)" != "{" ]; then
-            echo "::error::onadiet@$latest carries no provenance attestation, so the pipeline did not build it — not bumping"
+          if [ "$(printf '%s\n%s\n' "$current" "$latest" | sort -V | tail -n 1)" != "$latest" ]; then
+            echo "::error::npm's latest onadiet ($latest) is older than the formula's ($current) — not moving the formula back"
             exit 1
           fi
           branch="bump-onadiet-$latest"
           if git ls-remote --exit-code --heads origin "$branch" >/dev/null; then
-            echo "a PR branch for $latest already exists"
+            pr="$(gh pr list --repo "$GITHUB_REPOSITORY" --head "$branch" --state open --json number,createdAt \
+              --jq '.[0] // empty | "\(.number) \(.createdAt)"')"
+            if [ -z "$pr" ]; then
+              echo "::error::branch $branch exists but has no open pull request; delete the branch and the next run opens a new one"
+              exit 1
+            fi
+            number="${pr%% *}"
+            age=$(( $(date +%s) - $(date -d "${pr#* }" +%s) ))
+            if [ "$age" -gt 10800 ]; then
+              echo "::error::bump pull request #$number for onadiet $latest is still open after 3 hours: its tests failed or are waiting for approval"
+              exit 1
+            fi
+            echo "bump pull request #$number for onadiet $latest is open and waiting for its tests"
             exit 0
           fi
-          url="https://registry.npmjs.org/onadiet/-/onadiet-$latest.tgz"
-          # Right after `latest` moves, the tarball URL can still 404 for minutes: retry before failing.
+          {
+            echo "latest=$latest"
+            echo "branch=$branch"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Check the repository settings a self-merging bump relies on
+        if: steps.check.outputs.latest != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tested="$(gh api "repos/$GITHUB_REPOSITORY/branches/main" --jq '(.protection.required_status_checks.checks // [])
+            | map(.context) | (index("test-bot (macos-latest)") != null and index("test-bot (ubuntu-24.04)") != null)')"
+          if [ "$tested" != true ]; then
+            echo "::error::main does not require both brew test-bot checks, so a bump could merge untested — not opening one"
+            exit 1
+          fi
+          if [ "$(gh api "repos/$GITHUB_REPOSITORY" --jq .allow_auto_merge)" != true ]; then
+            echo "::error::auto-merge is off for this repository, so a bump would wait for a person — not opening one"
+            exit 1
+          fi
+
+      - name: Download the tarball and check onadiet's release workflow built it
+        id: verify
+        if: steps.check.outputs.latest != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          LATEST: ${{ steps.check.outputs.latest }}
+        run: |
+          set -euo pipefail
+          url="https://registry.npmjs.org/onadiet/-/onadiet-$LATEST.tgz"
           for attempt in 1 2 3 4 5 6; do
-            if curl -fsSL --max-time 30 "$url" -o package.tgz; then break; fi
+            if curl -fsSL --max-time 30 "$url" -o "$RUNNER_TEMP/package.tgz"; then break; fi
             if [ "$attempt" = 6 ]; then echo "::error::$url not downloadable yet; the next hourly run retries"; exit 1; fi
             sleep 60
           done
-          sha="$(sha256sum package.tgz | cut -d' ' -f1)"
-          rm -f package.tgz
-          git switch -c "$branch"
-          sed -i -E "s#^  url \".*\"#  url \"$url\"#; s#^  sha256 \".*\"#  sha256 \"$sha\"#" Formula/onadiet.rb
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "onadiet $latest"
-          git push -u origin "$branch"
-          gh pr create --fill --head "$branch"
+          if ! curl -fsSL --max-time 30 --retry 5 --retry-delay 10 --retry-all-errors \
+            "https://registry.npmjs.org/-/npm/v1/attestations/onadiet@$LATEST" -o "$RUNNER_TEMP/attestations.json"; then
+            echo "::error::could not fetch onadiet@$LATEST's provenance from npm; the next hourly run retries"
+            exit 1
+          fi
+          if ! jq -e 'first(.attestations[] | select(.predicateType == "https://slsa.dev/provenance/v1") | .bundle)' \
+            "$RUNNER_TEMP/attestations.json" > "$RUNNER_TEMP/provenance.json"; then
+            echo "::error::onadiet@$LATEST has no provenance on npm, so onadiet's release workflow did not publish it — not bumping"
+            exit 1
+          fi
+          if ! gh attestation verify "$RUNNER_TEMP/package.tgz" --bundle "$RUNNER_TEMP/provenance.json" \
+            --repo on-a-diet/onadiet --signer-workflow on-a-diet/onadiet/.github/workflows/release.yml \
+            --source-ref "refs/tags/v$LATEST" --digest-alg sha512 --deny-self-hosted-runners; then
+            echo "::error::the onadiet@$LATEST tarball's provenance does not show onadiet's release workflow built it from tag v$LATEST — not bumping"
+            exit 1
+          fi
+          {
+            echo "url=$url"
+            echo "sha256=$(sha256sum "$RUNNER_TEMP/package.tgz" | cut -d' ' -f1)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Get the tap bot's token
+        id: bot
+        if: steps.check.outputs.latest != ''
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.TAP_BOT_CLIENT_ID }}
+          private-key: ${{ secrets.TAP_BOT_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
+      - name: Push the bump branch as the tap bot
+        id: push
+        if: steps.check.outputs.latest != ''
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          BOT: ${{ steps.bot.outputs.app-slug }}[bot]
+          LATEST: ${{ steps.check.outputs.latest }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+          URL: ${{ steps.verify.outputs.url }}
+          SHA256: ${{ steps.verify.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          git config user.name "$BOT"
+          git config user.email "$(gh api "users/$BOT" --jq .id)+$BOT@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          sed -i -E "s#^  url \".*\"#  url \"$URL\"#; s#^  sha256 \".*\"#  sha256 \"$SHA256\"#" Formula/onadiet.rb
+          git commit -am "onadiet $LATEST"
+          git push -u origin "$BRANCH"
+          echo "head=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Open the bump pull request, set to merge once its tests pass
+        if: steps.check.outputs.latest != ''
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          LATEST: ${{ steps.check.outputs.latest }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+          HEAD: ${{ steps.push.outputs.head }}
+        run: |
+          set -euo pipefail
+          body="Moves the formula to onadiet $LATEST: the url and sha256 of the npm tarball, whose provenance shows"
+          body="$body onadiet's release workflow built it from tag v$LATEST. It merges itself once brew test-bot passes"
+          gh pr create --repo "$GITHUB_REPOSITORY" --head "$BRANCH" --title "onadiet $LATEST" --body "$body on macOS and Linux."
+          gh pr merge "$BRANCH" --repo "$GITHUB_REPOSITORY" --auto --squash --match-head-commit "$HEAD"
+
+      - name: Approve the bump pull request
+        if: steps.check.outputs.latest != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+        run: |
+          gh pr review "$BRANCH" --repo "$GITHUB_REPOSITORY" --approve \
+            --body "The change is the url and sha256 of a tarball whose provenance this workflow checked."
+
+      - name: Remove a half-done bump so the next hourly run starts over
+        if: failure() && steps.push.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+        run: |
+          state="$(gh pr view "$BRANCH" --repo "$GITHUB_REPOSITORY" --json state --jq .state 2>/dev/null || true)"
+          if [ "$state" = OPEN ]; then
+            gh pr close "$BRANCH" --repo "$GITHUB_REPOSITORY" --delete-branch \
+              --comment "This run failed before the bump was set to merge itself; the next hourly run opens a new one."
+          else
+            gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/heads/$BRANCH"
+          fi
+
+      - name: Close bump pull requests for older versions
+        if: steps.check.outputs.latest != ''
+        env:
+          GH_TOKEN: ${{ steps.bot.outputs.token }}
+          LATEST: ${{ steps.check.outputs.latest }}
+          BRANCH: ${{ steps.check.outputs.branch }}
+        run: |
+          set -euo pipefail
+          gh pr list --repo "$GITHUB_REPOSITORY" --state open --json number,headRefName \
+            --jq '.[] | select(.headRefName | startswith("bump-onadiet-")) | select(.headRefName != env.BRANCH) | .number' |
+            while read -r number; do
+              gh pr close "$number" --repo "$GITHUB_REPOSITORY" --delete-branch --comment "Superseded by onadiet $LATEST."
+            done

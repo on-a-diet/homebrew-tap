@@ -1,0 +1,6 @@
+# brew style (run by brew test-bot --only-tap-syntax) lints this tap's workflows with this file instead of
+# Homebrew's own actionlint config. It lists the Actions configuration variables the workflows read.
+self-hosted-runner:
+  labels: []
+config-variables:
+  - TAP_BOT_CLIENT_ID
