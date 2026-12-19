@@ -88,6 +88,9 @@ they are on whoever changes the settings.
 | Branch protection on `main`: one approval, and dismiss stale approvals when new commits are pushed | Settings → Branches |
 | Allow GitHub Actions to create and approve pull requests | Settings → Actions → General → Workflow permissions |
 
+`.github/actionlint.yaml` declares `TAP_BOT_CLIENT_ID` for `brew style`, which refuses Actions variables it does not
+know: rename the variable there too if you rename it.
+
 The last setting is repository-wide: a workflow on any branch can approve a pull request with its own token, so anyone
 who can push a branch here could use it to approve their own pull request. Keep write access to the people who may
 merge. This workflow runs only from `main`, so a dispatch from another branch cannot use the tap bot's key.

@@ -182,7 +182,8 @@ jobs:
           GH_TOKEN: ${{ steps.bot.outputs.token }}
           BRANCH: ${{ steps.check.outputs.branch }}
         run: |
-          if gh pr view "$BRANCH" --repo "$GITHUB_REPOSITORY" --json state --jq .state | grep -qx OPEN; then
+          state="$(gh pr view "$BRANCH" --repo "$GITHUB_REPOSITORY" --json state --jq .state 2>/dev/null || true)"
+          if [ "$state" = OPEN ]; then
             gh pr close "$BRANCH" --repo "$GITHUB_REPOSITORY" --delete-branch \
               --comment "This run failed before the bump was set to merge itself; the next hourly run opens a new one."
           else
