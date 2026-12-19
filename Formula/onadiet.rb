@@ -1,8 +1,8 @@
 class Onadiet < Formula
   desc "Shrink PDFs, images, and folders under a size limit — local and safe"
   homepage "https://onadiet.pages.dev"
-  url "https://registry.npmjs.org/onadiet/-/onadiet-0.2.0.tgz"
-  sha256 "a91286e529924b722bad27682408dea31d766c70b095636ed524a345bcc59c5a"
+  url "https://registry.npmjs.org/onadiet/-/onadiet-0.3.0.tgz"
+  sha256 "49b4f93904955ba68a3cb9515907d6b675766f78fda35da3d94c3b8259fe4aac"
   license "Apache-2.0"
 
   depends_on "node"
